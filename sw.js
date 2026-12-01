@@ -1,4 +1,4 @@
-var CACHE = "thai-money-note-v3";
+var CACHE = "thai-money-note-v4";
 var ASSETS = [
   "./",
   "./index.html",

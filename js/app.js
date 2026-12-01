@@ -4,13 +4,17 @@
 
   var STORAGE_ENTRIES = "thai-money-note:v1:entries";
   var STORAGE_OVERRIDES = "thai-money-note:v1:overrides";
-  var APP_VERSION = "1.2.0";
+  var STORAGE_OPENING = "thai-money-note:v1:opening";
+  var STORAGE_BASELINE = "thai-money-note:v1:baseline";
+  var APP_VERSION = "1.3.0";
 
   var state = {
     demo: false,
     tab: "today",
     entries: [],
     overrides: {},
+    opening: 0,
+    baseline: { net: 0, through: null },
     preview: [],
     editingId: null,
     categoryFor: null,
@@ -76,6 +80,76 @@
   function saveEntries() {
     if (state.demo) return;
     localStorage.setItem(STORAGE_ENTRIES, JSON.stringify(state.entries));
+  }
+
+  function parseStoredNumber(raw, fallback) {
+    if (raw == null || raw === "") return fallback;
+    var n = Number(raw);
+    return isFinite(n) ? n : fallback;
+  }
+
+  function loadOpening() {
+    var raw = localStorage.getItem(STORAGE_OPENING);
+    if (raw == null || raw === "") return 0;
+    try {
+      var parsed = JSON.parse(raw);
+      return parseStoredNumber(parsed, 0);
+    } catch (err) {
+      return parseStoredNumber(raw, 0);
+    }
+  }
+
+  function saveOpening() {
+    if (state.demo) return;
+    localStorage.setItem(STORAGE_OPENING, JSON.stringify(state.opening));
+  }
+
+  function loadBaseline() {
+    try {
+      var data = JSON.parse(localStorage.getItem(STORAGE_BASELINE) || "null");
+      if (!data || typeof data !== "object") return { net: 0, through: null };
+      var net = parseStoredNumber(data.net, 0);
+      var through = typeof data.through === "string" && /^\d{4}-\d{2}-\d{2}$/.test(data.through)
+        ? data.through
+        : null;
+      return { net: net, through: through };
+    } catch (err) {
+      return { net: 0, through: null };
+    }
+  }
+
+  function saveBaseline() {
+    localStorage.setItem(STORAGE_BASELINE, JSON.stringify({
+      net: state.baseline.net,
+      through: state.baseline.through
+    }));
+  }
+
+  function startingBaseline() {
+    return (state.opening || 0) + ((state.baseline && state.baseline.net) || 0);
+  }
+
+  function setCarry(el, amount) {
+    if (!el) return;
+    el.textContent = baht(amount);
+    el.className = "carry-amt " + (amount >= 0 ? "income" : "net-neg");
+  }
+
+  function syncOpeningInput() {
+    var el = $("opening-balance");
+    if (!el || document.activeElement === el) return;
+    el.value = state.opening ? String(state.opening) : "";
+  }
+
+  function applyOpeningFromInput() {
+    var el = $("opening-balance");
+    if (!el) return;
+    var n = MoneyNoteParser.parseNumber(el.value);
+    if (!isFinite(n)) n = 0;
+    state.opening = n;
+    saveOpening();
+    syncOpeningInput();
+    render();
   }
 
   function thaiMonthName(yearMonth) {
@@ -167,12 +241,13 @@
   function persistPruned(today) {
     var stored = loadEntries();
     var cutoff = MoneyNoteAdvice.retentionCutoff(today);
-    var pruned = MoneyNoteAdvice.pruneOlderThan(stored, cutoff);
-    if (pruned.length !== stored.length) {
-      try { localStorage.setItem(STORAGE_ENTRIES, JSON.stringify(pruned)); }
-      catch (err) {}
+    var folded = MoneyNoteAdvice.foldPurgedEntries(stored, cutoff, loadBaseline());
+    state.baseline = folded.baseline;
+    if (folded.changed) {
+      localStorage.setItem(STORAGE_ENTRIES, JSON.stringify(folded.kept));
+      saveBaseline();
     }
-    return pruned;
+    return folded.kept;
   }
 
   function parsedToEntry(parsed, date) {
@@ -317,14 +392,17 @@
       if (e.type === "income") income += e.total;
       else spent += e.total;
     });
+    var day = state.viewDate || bangkokToday();
+    var carry = MoneyNoteAdvice.broughtForward(state.entries, day, startingBaseline());
+    var remain = carry + income - spent;
     $("today-spent").textContent = baht(spent);
     $("today-income").textContent = baht(income);
-    $("today-net").textContent = baht(income - spent);
-    $("today-net").className = "num " + (income - spent >= 0 ? "income" : "net-neg");
+    $("today-net").textContent = baht(remain);
+    $("today-net").className = "num " + (remain >= 0 ? "income" : "net-neg");
+    setCarry($("today-carry-amt"), carry);
     syncDateUI();
 
     var hold = $("today-list");
-    var day = state.viewDate || bangkokToday();
     if (!list.length) {
       var empty = day === bangkokToday()
         ? "ยังไม่มีรายการวันนี้ พิมพ์ด้านบนแล้วกดเพิ่มได้เลย"
@@ -362,6 +440,7 @@
     $("week-income").textContent = baht(summary.income);
     $("week-net").textContent = baht(summary.net);
     $("week-net").className = "num " + (summary.net >= 0 ? "income" : "net-neg");
+    setCarry($("week-carry-amt"), MoneyNoteAdvice.balanceThrough(state.entries, bangkokToday(), startingBaseline()));
 
     var max = summary.catList.length ? summary.catList[0].total : 0;
     var bars = $("week-bars");
@@ -421,10 +500,14 @@
     $("month-title").textContent = thaiMonthName(yearMonth);
     $("month-prev").disabled = state.monthOffset >= 1;
     $("month-next").disabled = state.monthOffset <= 0;
+    var monthStart = yearMonth + "-01";
+    var monthCarry = MoneyNoteAdvice.broughtForward(state.entries, monthStart, startingBaseline());
+    var monthRemain = monthCarry + summary.income - summary.spent;
     $("month-spent").textContent = baht(summary.spent);
     $("month-income").textContent = baht(summary.income);
-    $("month-net").textContent = baht(summary.net);
-    $("month-net").className = "num " + (summary.net >= 0 ? "income" : "net-neg");
+    $("month-net").textContent = baht(monthRemain);
+    $("month-net").className = "num " + (monthRemain >= 0 ? "income" : "net-neg");
+    setCarry($("month-carry-amt"), monthCarry);
 
     var max = summary.catList.length ? summary.catList[0].total : 0;
     var bars = $("month-bars");
@@ -472,6 +555,7 @@
     renderToday();
     renderWeek();
     renderMonth();
+    syncOpeningInput();
   }
 
   function updatePreviewFromInput() {
@@ -656,10 +740,16 @@
     if (!confirm("ยืนยันอีกครั้ง ลบข้อมูลจริงทั้งหมดเลยไหม?")) return;
     localStorage.removeItem(STORAGE_ENTRIES);
     localStorage.removeItem(STORAGE_OVERRIDES);
+    localStorage.removeItem(STORAGE_OPENING);
+    localStorage.removeItem(STORAGE_BASELINE);
+    state.opening = 0;
+    state.baseline = { net: 0, through: null };
     if (!state.demo) {
       state.entries = [];
       state.overrides = {};
       render();
+    } else {
+      syncOpeningInput();
     }
   }
 
@@ -734,10 +824,13 @@
     var params = new URLSearchParams(location.search);
     state.demo = params.has("demo");
     state.overrides = loadOverrides();
+    state.opening = loadOpening();
     var today = bangkokToday();
     var pruned = persistPruned(today);
     if (state.demo) {
       state.entries = buildDemo(today);
+      state.opening = 0;
+      state.baseline = { net: 0, through: null };
     } else {
       state.entries = pruned;
     }
@@ -761,6 +854,15 @@
     $("entry-date").addEventListener("change", function () {
       setViewDate($("entry-date").value);
     });
+    if ($("opening-balance")) {
+      $("opening-balance").addEventListener("change", applyOpeningFromInput);
+      $("opening-balance").addEventListener("keydown", function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          $("opening-balance").blur();
+        }
+      });
+    }
     document.addEventListener("click", onClick);
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape") closeModal();

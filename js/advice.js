@@ -237,6 +237,67 @@
     return lines;
   }
 
+  function entryNet(e) {
+    if (!e || !isFinite(Number(e.total))) return 0;
+    return e.type === "income" ? Number(e.total) : -Number(e.total);
+  }
+
+  function netOf(entries) {
+    var n = 0;
+    (entries || []).forEach(function (e) { n += entryNet(e); });
+    return n;
+  }
+
+  /* Money on hand at the start of beforeYmd: baseline + net of every earlier day. */
+  function broughtForward(entries, beforeYmd, baseline) {
+    var n = isFinite(Number(baseline)) ? Number(baseline) : 0;
+    (entries || []).forEach(function (e) {
+      if (e && isYmd(e.date) && e.date < beforeYmd) n += entryNet(e);
+    });
+    return n;
+  }
+
+  /* Money on hand after all entries on or before throughYmd. */
+  function balanceThrough(entries, throughYmd, baseline) {
+    var n = isFinite(Number(baseline)) ? Number(baseline) : 0;
+    (entries || []).forEach(function (e) {
+      if (e && isYmd(e.date) && e.date <= throughYmd) n += entryNet(e);
+    });
+    return n;
+  }
+
+  /*
+    Fold net of entries older than cutoff into a stored baseline, then drop them.
+    previous: { net, through } where through is the first date not yet folded (exclusive upper bound of earlier folds).
+    Idempotent: a second call with the same cutoff does not add the same net again.
+  */
+  function foldPurgedEntries(entries, cutoffYmd, previous) {
+    previous = previous || {};
+    var prevNet = isFinite(Number(previous.net)) ? Number(previous.net) : 0;
+    var prevThrough = isYmd(previous.through) ? previous.through : null;
+    var kept = [];
+    var foldedNet = 0;
+    (entries || []).forEach(function (e) {
+      if (!e || !isYmd(e.date)) return;
+      if (e.date >= cutoffYmd) {
+        kept.push(e);
+        return;
+      }
+      if (!prevThrough || e.date >= prevThrough) foldedNet += entryNet(e);
+    });
+    var newThrough = prevThrough && prevThrough > cutoffYmd ? prevThrough : cutoffYmd;
+    var newNet = prevNet + foldedNet;
+    var sameThrough = previous.through === newThrough;
+    var sameNet = prevNet === newNet && foldedNet === 0;
+    var sameKept = kept.length === (entries || []).length;
+    return {
+      kept: kept,
+      baseline: { net: newNet, through: newThrough },
+      foldedNet: foldedNet,
+      changed: !(sameThrough && sameNet && sameKept)
+    };
+  }
+
   return {
     baht: baht,
     dateInMonth: dateInMonth,
@@ -251,6 +312,11 @@
     summarize: summarize,
     summarizeMonth: summarizeMonth,
     adviceFor: adviceFor,
-    uniqueDays: uniqueDays
+    uniqueDays: uniqueDays,
+    entryNet: entryNet,
+    netOf: netOf,
+    broughtForward: broughtForward,
+    balanceThrough: balanceThrough,
+    foldPurgedEntries: foldPurgedEntries
   };
 });
